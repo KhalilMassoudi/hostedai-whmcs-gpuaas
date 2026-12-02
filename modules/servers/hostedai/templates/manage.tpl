@@ -1,7 +1,6 @@
 {assign var=unique_id value=10|mt_rand:20}
 <link href="{$assets}/css/style.css?v={$unique_id}" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/validator/13.7.0/validator.min.js"></script>
-<script src="{$assets}/js/custom.js?v={$unique_id}"></script>
 
 {literal}
 <style>
@@ -299,9 +298,6 @@ var HOSTEDAI_CSRF_TOKEN = "{$csrfToken}";
   <div class="gpu-section" style="margin:16px">
     <div class="gpu-section-header">
       &#9889; Resource Overview
-      {if $loginURL}
-        <a href="{$loginURL}" class="gpu-btn gpu-btn-restart" style="margin-left:auto;padding:4px 14px;font-size:12px">Login</a>
-      {/if}
     </div>
     <div class="gpu-resource-grid">
       {foreach from=$resourcesData key=key item=item}
@@ -750,7 +746,7 @@ var HOSTEDAI_CSRF_TOKEN = "{$csrfToken}";
         <form method="post" style="margin:0;margin-left:auto" onsubmit="return confirmDelete()">
           <input type="hidden" name="token" value="{$csrfToken}">
           <input type="hidden" name="delete_instance" value="1">
-          <button type="submit" class="gpu-btn gpu-btn-delete">&#128465; Delete Instance</button>
+          <button type="submit" class="gpu-btn gpu-btn-delete">&#128465; Delete Instance &amp; Terminate Service</button>
         </form>
 
       </div>
@@ -803,7 +799,7 @@ var HOSTEDAI_CSRF_TOKEN = "{$csrfToken}";
       }
   }
   function confirmDelete() {
-      return confirm('WARNING: This will permanently delete your instance and all data.\n\nThis cannot be undone.\n\nAre you sure?');
+      return confirm('WARNING: This will permanently delete your instance and all data, AND terminate this service.\n\nThis cannot be undone.\n\nAre you sure?');
   }
 
   function copyToClipboard(elementId, btn) {

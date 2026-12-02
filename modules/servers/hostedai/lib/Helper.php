@@ -662,27 +662,6 @@ class Helper
         }
     }
 
-    /** Create One Time Login Token */
-    public function createOneTimeLoginToken($userEmail, $fullData = null)
-    {
-        try {
-            $endPoint = 'create-otl';
-            if ($fullData) {
-                $data = $fullData;
-            } else {
-                $data = [
-                    'email' => $userEmail,
-                    'send_email_invite' => false
-                ];
-            }
-            $curlResponse = $this->curlCall("POST", "createOneTimeLoginToken", $endPoint, $data);
-            return $curlResponse;
-        } catch (Exception $e) {
-            logActivity('Unable to create OTL token, Error: ' . $e->getMessage());
-            return ['httpcode' => 500, 'result' => null];
-        }
-    }
-
     // ──────────────────────────────────────────────────────────────────────────
     // GPU Pool (GPUaaS) helpers
     // ──────────────────────────────────────────────────────────────────────────
@@ -1061,6 +1040,19 @@ class Helper
                     $totalCost += (float) $interval->Resources->total_cost;
                 }
             }
+
+            // TEMP diagnostic (remove once the zero-cost issue is root-caused):
+            // the usage cron has been getting 0h/$0 back for a genuinely
+            // running instance on every window. Dump the raw interval keys
+            // Hosted AI's API actually returned so we can see whether it's
+            // posting any data at all for this window, or posting it under
+            // a different hour bucket / field name than expected above.
+            if ($totalHours == 0.0 && $totalCost == 0.0) {
+                logActivity('hostedai: getWindowUsage zero result for instance ' . $instanceId
+                    . ' window ' . $startDateTime . ' -> ' . $endDateTime
+                    . ' — raw intervals: ' . json_encode($inst->intervals));
+            }
+
             return ['hours' => $totalHours, 'cost' => $totalCost];
         } catch (\Exception $e) {
             logActivity('hostedai: getWindowUsage error: ' . $e->getMessage());
@@ -1484,14 +1476,12 @@ class Helper
             $data = ['url' => $baseUrl . $endpoint];
         }
 
-        // getInstanceCredentials returns a live SSH password in plain
-        // text; createOneTimeLoginToken returns a URL that itself logs
-        // someone straight into Hosted AI, no password needed. Every API
-        // call used to be logged here in full — both of those sat in
+        // getInstanceCredentials returns a live SSH password in plain text.
+        // Every API call used to be logged here in full — that sat in
         // WHMCS's Module Log in plaintext, visible to any admin with Log
         // access. Log that the call happened and what came back
         // (success/failure), not the credentials themselves.
-        $sensitiveActions = ['getInstanceCredentials', 'createOneTimeLoginToken'];
+        $sensitiveActions = ['getInstanceCredentials'];
         if (in_array($action, $sensitiveActions, true)) {
             $logRequest  = '[redacted]';
             $logResponse = 'HTTP ' . $httpCode . ' [redacted — contains live credentials]';

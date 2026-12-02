@@ -76,16 +76,10 @@ function hostedai_ConfigOptions(array $params)
         }
     }
     
-    if (empty($serverParams)) {
-        // Every dropdown below will come back empty if this is empty —
-        // no server resolved for this product at all (not assigned yet,
-        // assigned directly instead of via a Server Group, or the
-        // assigned server isn't type=hostedai / is disabled).
-        logActivity('hostedai_ConfigOptions: no server resolved for product '
-            . ($pid ?: '?') . ' (servergroup=' . ($serverGroupToUse ?? 'none')
-            . ') — all policy/pool dropdowns will be empty until a server is assigned.');
-    }
-
+    // $serverParams may be empty here (no Server Group assigned to this
+    // product) — Helper's own constructor already falls back to "the one
+    // hostedai-type server" whenever serverhostname/serverpassword aren't
+    // passed in, so the dropdowns below still populate correctly.
     $helper = new Helper($serverParams);
 
     /** Get the API to fetch the pricing policy items */
@@ -270,20 +264,48 @@ function hostedai_ConfigOptions(array $params)
             ),
             'Description' => '',
         ),
+        // configoption7 — formerly a static "Login URL" the client dashboard
+        // linked out to Hosted AI's own panel. Removed: clients manage
+        // everything from their own WHMCS client area and should never be
+        // sent to, or see any branding/button for, Hosted AI's panel
+        // directly. Relabeled rather than deleted, same reason as
+        // configoption8/14 below — WHMCS numbers ConfigOptions by array
+        // position, not key name, so removing this entry would shift every
+        // field after it (8-24) and scramble already-saved per-product
+        // values on every existing product.
         'loginUrl' => array(
-            'FriendlyName' => 'Login URL',
+            'FriendlyName' => 'Unused / Reserved',
             'Type' => 'text',
             'Size' => '255',
         ),
+        // configoption8 — unused (never read anywhere in this module).
+        // Relabeled rather than deleted: WHMCS numbers ConfigOptions by
+        // their position in this array, not by key name, so removing an
+        // entry here would shift every field after it (9-24) and scramble
+        // already-saved per-product values (region ID, GPU pool, instance
+        // type, etc.) on every existing product. Safe to repurpose this
+        // slot in place for a future field, same as configoption9 above.
         'suspentionDays' => array(
-            'FriendlyName' => 'No. of Suspension Days',
+            'FriendlyName' => 'Unused / Reserved',
             'Type' => 'text',
             'Size' => '25',
         ),
-        'termminationDays' => array(
-            'FriendlyName' => 'No. of Termination Days',
+        // configoption9 — repurposed from the unused "No. of Termination
+        // Days" field (never read anywhere in this module) to carry the
+        // USD to TND Exchange Rate instead. WHMCS server modules only
+        // support up to 24 ConfigOptions fields (configoption1-24) — this
+        // module previously defined 25, so the 25th one could never
+        // actually be saved; it silently reverted to its default (0) no
+        // matter what was entered. Reusing this dead slot in its exact
+        // same position avoids shifting every other field's number, which
+        // would otherwise scramble already-saved values (region ID, GPU
+        // pool, instance type, etc.) on every existing product.
+        'usd_to_tnd_rate' => array(
+            'FriendlyName' => 'USD to TND Exchange Rate',
             'Type' => 'text',
-            'Size' => '25',
+            'Size' => '10',
+            'Default' => '0',
+            'Description' => 'Multiplies Hosted AI\'s USD vendor cost before it is deducted from GPU Credits (a TND balance). Must be set above 0 — usage charging is skipped (and retried next run) until it is. Update periodically to track the real rate; it is not fetched live.',
         ),
 
         // configoption10 — GPU pool to subscribe on provisioning
@@ -342,13 +364,14 @@ function hostedai_ConfigOptions(array $params)
             'Description' => 'Ephemeral storage block for instance creation',
         ),
 
-        // configoption14 — Service ID (the hostedai service/workspace service UUID)
+        // configoption14 — unused (never read anywhere in this module; the
+        // real service_id used in instance creation comes from the Recipe
+        // Map, configoption18). Relabeled rather than deleted — see the
+        // configoption8 comment above for why.
         'gpu_service_id' => array(
-            'FriendlyName' => 'Service ID',
+            'FriendlyName' => 'Unused / Reserved',
             'Type' => 'text',
             'Size' => '64',
-            'Default' => '6d578de2-f4a5-44d5-b9be-49d35f2ed7ff',
-            'Description' => 'hostedai service UUID used in instance creation',
         ),
 
         // configoption15 — Image hash for the instance OS image
@@ -475,21 +498,6 @@ function hostedai_ConfigOptions(array $params)
             'Cols' => '50',
             'Default' => '',
             'Description' => 'JSON: {"accelerator_map":{"<GPU Accelerator option name>":{"pool_id":8,"region_id":6}},"flavor_map":{"<Instance Flavor option name>":"<instance_type_id UUID>"},"storage_map":{"<Storage Size option name>":"<storage_block_id UUID>"}}. Only used when the matching Configurable Option is assigned to this product — leave blank for admin-fixed products.',
-        ),
-
-        // configoption25 — GPU Credits are a TND balance (top-ups are
-        // sold in TND; the client-facing pages show "DT"), but Hosted
-        // AI's own vendor cost comes back in USD. This rate converts
-        // that USD vendor cost to TND before it's deducted — it does
-        // NOT affect configoption19 (Base Hourly Rate) or configoption20
-        // (Recipe Setup Fee Map), which the admin types directly in TND
-        // already, same as any other admin-set field in this module.
-        'usd_to_tnd_rate' => array(
-            'FriendlyName' => 'USD to TND Exchange Rate',
-            'Type' => 'text',
-            'Size' => '10',
-            'Default' => '0',
-            'Description' => 'Multiplies Hosted AI\'s USD vendor cost before it is deducted from GPU Credits (a TND balance). Must be set above 0 — usage charging is skipped (and retried next run) until it is. Update periodically to track the real rate; it is not fetched live.',
         ),
 
     );
@@ -793,7 +801,7 @@ function hostedai_CreateAccount(array $params)
             require_once __DIR__ . '/../../../includes/hostedai_wallet.php';
             $createTimeBalance = hostedai_wallet_get_balance($clientId);
             if ($createTimeBalance <= 0) {
-                $msg = "Instance creation blocked for service {$serviceId}: client's GPU Credits balance is \${$createTimeBalance}. Top up before this instance can be provisioned.";
+                $msg = "Instance creation blocked for service {$serviceId}: client's GPU Credits balance is {$createTimeBalance} DT. Top up before this instance can be provisioned.";
                 logActivity('hostedai CreateAccount error: ' . $msg);
                 return $msg;
             }
@@ -1139,7 +1147,6 @@ function hostedai_AdminServicesTabFields(array $params)
         global $CONFIG;
         global $whmcs;
 
-        $loginURL = !empty($params['configoption7']) ? $params['configoption7'] : '#';
         $helper = new Helper($params);
 
         $assets = $CONFIG['SystemURL'] . "/modules/servers/hostedai/assets";
@@ -1267,8 +1274,7 @@ function hostedai_AdminServicesTabFields(array $params)
                         $informationHtml = '
                         <link href="' . $assets . '/css/style.css?v=' . $random . '" rel="stylesheet">
                         <script src="https://cdnjs.cloudflare.com/ajax/libs/validator/13.7.0/validator.min.js"></script>
-                        <script src="' . $assets . '/js/custom.js?v=' . $random . '"></script>
-                
+
                         <table class="ad_on_table_dash table table-striped" width="100%" cellspacing="0" cellpadding="0" border="0">
                             <tbody>
                                 <tr>
@@ -1490,7 +1496,7 @@ function hostedai_ClientArea(array $params)
                     // their suspension is WHMCS's normal overdue-invoice flow.
                     $startBillingMode = !empty($params['configoption22']) ? $params['configoption22'] : 'usage';
                     if (($action === 'start' || $action === 'restart') && $startBillingMode !== 'subscription' && $walletBalance <= 0) {
-                        $actionBlockedMessage = 'Your GPU Credits balance is $0.00. Please top up before starting this instance.';
+                        $actionBlockedMessage = 'Your GPU Credits balance is ' . number_format($walletBalance, 2) . ' DT. Please top up before starting this instance.';
                         logActivity('hostedai: blocked ' . $action . ' for service ' . $params['serviceid']
                             . ' — GPU Credits balance is ' . $walletBalance);
                         $action = null; // fall through without starting/restarting
@@ -1526,6 +1532,28 @@ function hostedai_ClientArea(array $params)
                         );
                         logActivity('hostedai: client deleted instance '
                             . $instanceId);
+
+                        // Deleting the instance from the client area is the
+                        // client's own cancellation action, not just a VM
+                        // reset — so it also terminates the WHMCS service
+                        // itself (sets it to Terminated), via the same
+                        // ModuleTerminate path the admin/automated flows
+                        // use. The instance ID note was already cleared
+                        // above, so TerminateAccount's own instance-delete
+                        // step is a no-op here — this only drives the
+                        // WHMCS status change plus any remaining cleanup
+                        // (shared volume, team detail).
+                        $terminateResult = $helper->suspendTerminate_service(
+                            $params['serviceid'], $params['pid'], 'ModuleTerminate'
+                        );
+                        if (!empty($terminateResult['result']) && $terminateResult['result'] === 'success') {
+                            logActivity('hostedai: service ' . $params['serviceid']
+                                . ' terminated in WHMCS following client-initiated instance deletion');
+                        } else {
+                            logActivity('hostedai: instance ' . $instanceId . ' deleted but WHMCS'
+                                . ' ModuleTerminate failed for service ' . $params['serviceid']
+                                . ' — ' . json_encode($terminateResult));
+                        }
                     } else {
                         logActivity('hostedai: client instance deletion failed for ' . $instanceId
                             . ' (HTTP ' . ($deleteInstResponse['httpcode'] ?? '?') . ') — note left in place so it stays tracked.');
@@ -1535,8 +1563,6 @@ function hostedai_ClientArea(array $params)
             }
         }
         // ── END ACTION HANDLER ──────────────────────────────
-
-        $loginURL = !empty($params['configoption7']) ? $params['configoption7'] : '#';
 
         $assets = $CONFIG['SystemURL'] . "/modules/servers/hostedai/assets";
 
@@ -1675,7 +1701,6 @@ function hostedai_ClientArea(array $params)
                             'responseData'        => $responseData,
                             'teammembers'         => $getTeamMembers ? $getTeamMembers['result']->members : '',
                             'resourcesData'       => $resourceOverviewData,
-                            'loginURL'            => '',
                             'serviceId'           => $params['serviceid'],
                             'userEmail'           => $params['clientsdetails']['email'],
                             'assets'              => $assets,

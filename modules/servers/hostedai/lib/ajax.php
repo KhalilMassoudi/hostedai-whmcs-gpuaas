@@ -60,9 +60,7 @@ if (!defined('HOSTEDAI_TERMINAL_JWT_SECRET')) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = $_POST['action'] ?? '';
 
-    if ($action === 'generate_otl') {
-        generateOTL();
-    } elseif ($action === 'generate_terminal_token') {
+    if ($action === 'generate_terminal_token') {
         generateTerminalToken();
     } elseif ($action === 'check_service_status') {
         checkServiceStatus();
@@ -71,166 +69,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 } else {
     echo json_encode(['success' => false, 'message' => 'Invalid request method']);
-}
-
-function generateOTL() {
-    try {
-        check_token("WHMCS.default");
-
-        $serviceId = (int) ($_POST['service_id'] ?? 0);
-        $staticLoginUrl = $_POST['static_login_url'] ?? '';
-
-        if (empty($serviceId)) {
-            echo json_encode([
-                'success' => false,
-                'message' => 'Missing required parameters',
-                'fallback_url' => $staticLoginUrl
-            ]);
-            return;
-        }
-
-        // Never trust a client-supplied email for this: only the WHMCS
-        // client actually logged into this session, requesting a login
-        // link for a service they own, may generate one. The email used
-        // is always looked up server-side from that session's own client
-        // record below — $_POST['user_email'] is intentionally ignored.
-        $sessionClientId = (int) ($_SESSION['uid'] ?? 0);
-        if (!$sessionClientId) {
-            echo json_encode([
-                'success' => false,
-                'message' => 'You must be logged in to do this.',
-                'fallback_url' => $staticLoginUrl
-            ]);
-            return;
-        }
-
-        // Get service details to retrieve server configuration
-        $service = Capsule::table('tblhosting')->where('id', $serviceId)->first();
-        if (!$service || (int) $service->userid !== $sessionClientId) {
-            logActivity('hostedai: OTL request for service ' . $serviceId
-                . ' denied — does not belong to logged-in client ' . $sessionClientId);
-            echo json_encode([
-                'success' => false,
-                'message' => 'Service not found',
-                'fallback_url' => $staticLoginUrl
-            ]);
-            return;
-        }
-
-        if ($service->domainstatus !== 'Active') {
-            logActivity('hostedai: OTL request for service ' . $serviceId
-                . ' denied — status is ' . $service->domainstatus . ', not Active');
-            echo json_encode([
-                'success' => false,
-                'message' => 'This service is not active.',
-                'fallback_url' => $staticLoginUrl
-            ]);
-            return;
-        }
-
-        $client = Capsule::table('tblclients')->where('id', $sessionClientId)->first();
-        if (!$client || empty($client->email)) {
-            echo json_encode([
-                'success' => false,
-                'message' => 'Account email not found',
-                'fallback_url' => $staticLoginUrl
-            ]);
-            return;
-        }
-        $userEmail = $client->email;
-
-        // Get server details
-        $server = Capsule::table('tblservers')->where('id', $service->server)->where('type', 'hostedai')->first();
-        if (!$server) {
-            echo json_encode([
-                'success' => false,
-                'message' => 'Server configuration not found',
-                'fallback_url' => $staticLoginUrl
-            ]);
-            return;
-        }
-        
-        // Create helper with server params
-        $params = [
-            'serverhostname' => $server->hostname,
-            'serverpassword' => decrypt($server->password)
-        ];
-        
-        $helper = new Helper($params);
-
-        // Hosted AI's create-otl endpoint takes only an email and will
-        // issue a login link for any existing one — it has no concept of
-        // "this WHMCS session" at all. WHMCS's own client email field is
-        // self-service editable (Account Details), so without this check
-        // a customer could set their own email to any other customer's
-        // (or an admin's) Hosted AI email and get a valid login link for
-        // that other account. Verifying the email actually belongs to a
-        // member of *this client's own team* closes that: a customer
-        // can't make themselves a member of someone else's team just by
-        // typing that person's email into a WHMCS form.
-        $teamId = $helper->getClientTeamId($sessionClientId);
-        if (empty($teamId)) {
-            logActivity("hostedai: OTL request for service {$serviceId} denied — client {$sessionClientId} has no resolvable team");
-            echo json_encode([
-                'success' => false,
-                'message' => 'Unable to verify your account. Using standard login.',
-                'fallback_url' => $staticLoginUrl
-            ]);
-            return;
-        }
-
-        $teamMembersResponse = $helper->getTeamMembers($teamId);
-        $isOwnTeamMember = false;
-        if (($teamMembersResponse['httpcode'] ?? 0) == 200 && !empty($teamMembersResponse['result']->members)) {
-            foreach ($teamMembersResponse['result']->members as $member) {
-                if (strcasecmp($member->user->email ?? '', $userEmail) === 0) {
-                    $isOwnTeamMember = true;
-                    break;
-                }
-            }
-        }
-
-        if (!$isOwnTeamMember) {
-            logActivity("hostedai: OTL request for service {$serviceId} denied — email {$userEmail} is not a member of client {$sessionClientId}'s team {$teamId}");
-            echo json_encode([
-                'success' => false,
-                'message' => 'Unable to verify your account. Using standard login.',
-                'fallback_url' => $staticLoginUrl
-            ]);
-            return;
-        }
-
-        $otlResponse = $helper->createOneTimeLoginToken($userEmail);
-        
-        if ($otlResponse && $otlResponse['httpcode'] == 201 && isset($otlResponse['result']->url)) {
-            echo json_encode([
-                'success' => true,
-                'login_url' => $otlResponse['result']->url,
-                'message' => 'One-time login link generated successfully'
-            ]);
-        } else {
-            // Log the error for debugging
-            $errorMsg = 'OTL generation failed';
-            if (isset($otlResponse['result']->message)) {
-                $errorMsg .= ': ' . $otlResponse['result']->message;
-            }
-            logActivity('OTL Generation Failed', $errorMsg);
-            
-            echo json_encode([
-                'success' => false,
-                'message' => 'Unable to generate secure login link. Using standard login.',
-                'fallback_url' => $staticLoginUrl
-            ]);
-        }
-        
-    } catch (Exception $e) {
-        logActivity('OTL AJAX Error', $e->getMessage());
-        echo json_encode([
-            'success' => false,
-            'message' => 'An error occurred. Using standard login.',
-            'fallback_url' => $staticLoginUrl
-        ]);
-    }
 }
 
 /**
@@ -243,13 +81,27 @@ function generateOTL() {
  *
  * Ownership is checked against the logged-in client's own session
  * ($_SESSION['uid']), not anything the client supplies — the client only
- * ever sends a service_id, same pattern as the fix applied to
- * generateOTL() in the hostedai-module-audit branch.
+ * ever sends a service_id.
  */
 function generateTerminalToken()
 {
     try {
-        check_token("WHMCS.default");
+        // check_token("WHMCS.default") only ever succeeds when a page is
+        // loaded through WHMCS's real front controller (clientarea.php),
+        // which runs the full framework bootstrap. This file is reached
+        // via lib/terminal.php's own minimal, manual init.php require —
+        // not equivalent — so check_token() can never pass here (confirmed
+        // in production: every single call logged "Invalid CSRF Protection
+        // Token", even for a legitimate same-browser request). A same-
+        // origin check accomplishes the thing CSRF protection actually
+        // needs here — reject a request that didn't originate from this
+        // site — without depending on WHMCS-internal session state this
+        // script never properly initializes.
+        if (!hostedai_terminal_verify_same_origin()) {
+            logActivity('hostedai terminal: token request rejected — Origin/Referer did not match this site');
+            echo json_encode(['success' => false, 'message' => 'Invalid request origin']);
+            return;
+        }
 
         if (empty($_SESSION['uid'])) {
             echo json_encode(['success' => false, 'message' => 'Not logged in']);
@@ -275,21 +127,27 @@ function generateTerminalToken()
             return;
         }
 
-        // A service on another server module entirely (not hostedai) would
-        // otherwise have its own server's decrypted password sent to its
-        // own hostname below — harmless in the sense it goes back to its
-        // rightful host, but there's no reason this endpoint should ever
-        // touch a non-hostedai server at all.
-        $server = Capsule::table('tblservers')->where('id', $service->server)->where('type', 'hostedai')->first();
-        if (!$server) {
-            echo json_encode(['success' => false, 'message' => 'Server configuration not found']);
+        // Confirm this service actually belongs to the hostedai module before
+        // touching any server credentials — same safety goal as the old
+        // tblservers-type check, but verified via the product's own
+        // servertype instead of requiring this specific service to have an
+        // individual WHMCS Server assigned. tblhosting.server is 0 for any
+        // service whose product only configures a GPU Pool (Module Settings)
+        // and never a WHMCS "Server" — common for Pay Per Use products.
+        // Helper's own constructor already falls back to "the one
+        // hostedai-type server" whenever no serverhostname/serverpassword is
+        // passed in (see Helper.php), which is exactly how every other
+        // hostedai.php function (CreateAccount, ClientArea, etc.) already
+        // gets its credentials — so do the same here instead of requiring an
+        // exact per-service server match that may never exist.
+        $product = Capsule::table('tblproducts')->where('id', $service->packageid)->first();
+        if (!$product || $product->servertype !== 'hostedai') {
+            logActivity("hostedai terminal: denied token request for service #{$serviceId} — product servertype is not hostedai");
+            echo json_encode(['success' => false, 'message' => 'Service not found']);
             return;
         }
 
-        $helper = new Helper([
-            'serverhostname' => $server->hostname,
-            'serverpassword' => decrypt($server->password),
-        ]);
+        $helper = new Helper();
 
         $instanceId = $helper->getPoolSubscriptionIdFromNotes($serviceId);
         if (empty($instanceId)) {
@@ -375,6 +233,36 @@ function checkServiceStatus()
         logActivity('hostedai check_service_status error: ' . $e->getMessage());
         echo json_encode(['success' => false, 'message' => 'An error occurred']);
     }
+}
+
+/**
+ * Same-origin check used in place of WHMCS's check_token() for the
+ * terminal token endpoint (see generateTerminalToken()). Accepts the
+ * request only if its Origin (preferred — sent by fetch()/XHR POSTs in
+ * every modern browser) or, failing that, its Referer, matches this
+ * site's own scheme+host. Rejects if neither header is present at all,
+ * rather than failing open.
+ */
+function hostedai_terminal_verify_same_origin()
+{
+    $host = $_SERVER['HTTP_HOST'] ?? '';
+    if (!$host) {
+        return false;
+    }
+
+    $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
+    if ($origin !== '') {
+        $originHost = parse_url($origin, PHP_URL_HOST);
+        return $originHost !== null && strcasecmp($originHost, parse_url('http://' . $host, PHP_URL_HOST)) === 0;
+    }
+
+    $referer = $_SERVER['HTTP_REFERER'] ?? '';
+    if ($referer !== '') {
+        $refererHost = parse_url($referer, PHP_URL_HOST);
+        return $refererHost !== null && strcasecmp($refererHost, parse_url('http://' . $host, PHP_URL_HOST)) === 0;
+    }
+
+    return false;
 }
 
 /** Minimal dependency-free HS256 JWT encoder — matches what the Node
