@@ -28,9 +28,16 @@ function hostedai_wallet_ensure_tables()
         Capsule::schema()->create('mod_hostedai_wallet', function ($table) {
             $table->integer('client_id')->unsigned();
             $table->decimal('balance', 12, 4)->default(0);
+            // Nullable: a null here means "decided before the brand-currency
+            // feature existed" and is always treated as TND (see
+            // hostedai_wallet_get_currency) — every wallet up to now has in
+            // fact been TND, so this is a no-op for every existing client.
+            $table->string('currency', 3)->nullable();
             $table->timestamp('updated_at')->nullable();
             $table->primary('client_id');
         });
+    } else {
+        hostedai_wallet_ensure_currency_column();
     }
 
     if (!Capsule::schema()->hasTable('mod_hostedai_wallet_ledger')) {
@@ -89,6 +96,43 @@ function hostedai_wallet_ensure_ref_unique_index()
     } catch (\Exception $e) {
         logActivity('hostedai wallet: could not ensure ref unique index: ' . $e->getMessage());
     }
+}
+
+/**
+ * One-time migration for a wallet table created before the currency column
+ * existed. Same cheap-to-call-every-request / runs-once-ever shape as
+ * hostedai_wallet_ensure_ref_unique_index() above.
+ */
+function hostedai_wallet_ensure_currency_column()
+{
+    static $checked = false;
+    if ($checked) {
+        return;
+    }
+    $checked = true;
+
+    try {
+        if (!Capsule::schema()->hasColumn('mod_hostedai_wallet', 'currency')) {
+            Capsule::schema()->table('mod_hostedai_wallet', function ($table) {
+                $table->string('currency', 3)->nullable();
+            });
+        }
+    } catch (\Exception $e) {
+        logActivity('hostedai wallet: could not ensure currency column: ' . $e->getMessage());
+    }
+}
+
+/**
+ * Wallet currency for a client — 'TND' for any client decided (or
+ * predating) the brand-currency feature, otherwise whatever currency was
+ * stored for them at signup (see includes/hooks/hostedai_brand_currency.php).
+ */
+function hostedai_wallet_get_currency($clientId)
+{
+    hostedai_wallet_ensure_tables();
+
+    $row = Capsule::table('mod_hostedai_wallet')->where('client_id', $clientId)->first();
+    return ($row && !empty($row->currency)) ? $row->currency : 'TND';
 }
 
 /**
@@ -237,6 +281,35 @@ function hostedai_wallet_is_duplicate_ref_error(\Exception $e)
     $code = $previous instanceof \Exception ? $previous->getCode() : $e->getCode();
 
     return (string) $code === '23000' || strpos($e->getMessage(), 'Duplicate entry') !== false;
+}
+
+/**
+ * Exchange rate to convert an amount in $fromCode into $toCode, using
+ * WHMCS's own tblcurrencies rates (each stored relative to the same WHMCS
+ * default currency, whatever that is) — NOT the manually-entered
+ * configoption9 "USD to TND Exchange Rate", which only ever covers the
+ * USD -> TND leg (TND is not itself a WHMCS currency, so it can't appear
+ * in tblcurrencies at all; that manual field is still what prices the TND
+ * wallet path in hostedai_usage_cron.php).
+ *
+ * Returns null (never a guessed/default rate) if either currency code
+ * isn't a WHMCS currency — the caller should skip and retry, same as an
+ * unset configoption9.
+ */
+function hostedai_currency_convert_rate($fromCode, $toCode)
+{
+    if (strcasecmp($fromCode, $toCode) === 0) {
+        return 1.0;
+    }
+
+    $fromRate = Capsule::table('tblcurrencies')->where('code', $fromCode)->value('rate');
+    $toRate   = Capsule::table('tblcurrencies')->where('code', $toCode)->value('rate');
+
+    if (empty($fromRate) || empty($toRate)) {
+        return null;
+    }
+
+    return (float) $toRate / (float) $fromRate;
 }
 
 function hostedai_wallet_credit($clientId, $amount, $description, $ref = null)

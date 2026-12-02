@@ -32,7 +32,12 @@ if (php_sapi_name() !== 'cli') {
     }
 }
 
-require_once __DIR__ . '/../includes/hostedai_wallet.php';
+// Not __DIR__ . '/../includes/...' — this script is meant to be deployed
+// outside the webroot (e.g. whmcsdata/crons/, per the $whmcspath config.php
+// convention above), so it can't assume it's still a sibling of includes/.
+// ROOTDIR is defined by init.php (required above) and always points at the
+// real WHMCS webroot, regardless of where this cron file itself lives.
+require_once ROOTDIR . '/includes/hostedai_wallet.php';
 
 $helper = new Helper();
 
@@ -84,11 +89,18 @@ try {
         logActivity('hostedai usage cron: added pending_charge column');
     }
 
-    // ── Step 2: all Active services on a hostedai-type server ───────────────
+    // ── Step 2: all Active services on a hostedai product ───────────────────
+    // Joined on tblproducts.servertype, not tblservers — tblhosting.server
+    // is 0 for any service whose product only configures a GPU Pool (Module
+    // Settings) and never a WHMCS "Server" (common for Pay Per Use
+    // products), so an INNER JOIN through tblservers silently dropped those
+    // services from billing entirely. Helper's own constructor already
+    // falls back to "the one hostedai-type server" when no server is
+    // assigned — the actual module type lives on the product, not the server.
     $services = Capsule::table('tblhosting')
-        ->join('tblservers', 'tblhosting.server', '=', 'tblservers.id')
+        ->join('tblproducts', 'tblhosting.packageid', '=', 'tblproducts.id')
         ->where('tblhosting.domainstatus', 'Active')
-        ->where('tblservers.type', 'hostedai')
+        ->where('tblproducts.servertype', 'hostedai')
         ->select('tblhosting.*')
         ->get();
 
@@ -150,12 +162,29 @@ try {
             $product = Capsule::table('tblproducts')->where('id', $service->packageid)->first();
             $rate = (float) ($product->configoption19 ?? 0);
 
-            // GPU Credits are a TND balance (top-ups are sold in TND,
-            // every client-facing page shows "DT"), but Hosted AI's own
-            // vendor cost (fetched below) comes back in USD. Previously
-            // that USD number was deducted directly as if it were TND —
-            // a 150 TND top-up was being spent as if it were $150.
-            $usdToTndRate = (float) ($product->configoption25 ?? 0);
+            // GPU Credits wallets are no longer always TND — the Multibrand
+            // brand-currency feature (includes/hooks/hostedai_brand_currency.php)
+            // gives an international client a wallet in whatever currency
+            // WHMCS itself already assigned them. Hosted AI's own vendor cost
+            // (fetched below) always comes back in USD, so it has to be
+            // converted into THIS client's wallet currency, not assumed TND.
+            $walletCurrency = hostedai_wallet_get_currency($service->userid);
+
+            // TND itself is not a WHMCS currency (it predates WHMCS
+            // multi-currency here), so it can never be looked up in
+            // tblcurrencies — it only ever has this one manually-entered
+            // rate. Previously the raw USD vendor cost was deducted directly
+            // as if it were TND — a 150 TND top-up was being spent as if it
+            // were $150.
+            //
+            // Read from configoption9, not configoption25 — WHMCS server
+            // modules only support up to 24 ConfigOptions fields, so a
+            // 25th one (where this used to live) could never actually be
+            // saved by WHMCS; it silently reverted to 0 no matter what the
+            // admin entered. configoption9 was the unused "No. of
+            // Termination Days" field (never read anywhere), repurposed
+            // in place for this instead — see hostedai.php.
+            $usdToTndRate = (float) ($product->configoption9 ?? 0);
 
             // Fixed Subscription products are billed entirely through their
             // WHMCS recurring invoice (+ native overdue-suspension automation,
@@ -208,30 +237,48 @@ try {
                     continue;
                 }
 
-                if ($usdToTndRate <= 0) {
-                    // Never guess a rate and never charge raw USD as if
-                    // it were TND — skip this window and retry next run
-                    // (same as a getWindowUsage failure above) until the
-                    // admin sets configoption25 for this product.
-                    logActivity("hostedai usage cron: service {$serviceId} skipped — USD to TND Exchange Rate (configoption25) is not set on product {$service->packageid}. Will retry next run.");
-                    continue;
-                }
-
-                // ── Step 3e/f: compute charge ────────────────────────────
+                // ── Step 3e/f: resolve USD -> wallet-currency rate ───────
                 // Charge = vendor cost reported by Hosted AI for this window
                 // (driven by the team's Pricing Policy — already includes our
                 // margin once a real, non-zero policy is assigned), converted
-                // from USD to TND, PLUS the admin's flat platform rate
-                // (configoption19, already entered directly in TND/hour by
-                // the admin — not converted). Recipe pricing is a separate
-                // one-time fee charged once at CreateAccount — not part of
-                // this recurring rate.
-                //
+                // from USD into THIS client's wallet currency. Recipe pricing
+                // is a separate one-time fee charged once at CreateAccount —
+                // not part of this recurring rate.
+                if ($walletCurrency === 'TND') {
+                    if ($usdToTndRate <= 0) {
+                        // Never guess a rate and never charge raw USD as if
+                        // it were TND — skip this window and retry next run
+                        // (same as a getWindowUsage failure above) until the
+                        // admin sets configoption9 for this product.
+                        logActivity("hostedai usage cron: service {$serviceId} skipped — USD to TND Exchange Rate (configoption9) is not set on product {$service->packageid}. Will retry next run.");
+                        continue;
+                    }
+                    $conversionRate     = $usdToTndRate;
+                    // configoption19 is entered directly in TND/hour by the
+                    // admin — not converted, only meaningful for TND wallets.
+                    $platformRateCharge = $hours * $rate;
+                    $conversionNote     = "converted at {$usdToTndRate} (USD -> TND)";
+                } else {
+                    // configoption19 was only ever defined as TND/hour — there
+                    // is no defined conversion for it into another currency
+                    // yet, so the flat platform rate is intentionally not
+                    // charged here for international wallets; only the
+                    // vendor cost (converted via WHMCS's own currency rates)
+                    // is billed.
+                    $conversionRate = hostedai_currency_convert_rate('USD', $walletCurrency);
+                    if ($conversionRate === null) {
+                        logActivity("hostedai usage cron: service {$serviceId} skipped — no WHMCS exchange rate found for USD -> {$walletCurrency}. Will retry next run.");
+                        continue;
+                    }
+                    $platformRateCharge = 0.0;
+                    $conversionNote     = "converted at {$conversionRate} (USD -> {$walletCurrency}); platform rate not applied — not yet configured for {$walletCurrency}";
+                }
+
                 // WHMCS AddCredit only accepts 2 decimal places, but hourly
                 // usage at low rates produces fractions of a cent. Never
                 // round those away — bank them in pending_charge until they
-                // cross the 0.01 DT minimum, so no usage is ever silently lost.
-                $rawCharge = ($vendorCost * $usdToTndRate) + ($hours * $rate);
+                // cross the 0.01-unit minimum, so no usage is ever silently lost.
+                $rawCharge = ($vendorCost * $conversionRate) + $platformRateCharge;
 
                 if ($rawCharge > 0) {
                     $totalDue   = $rawCharge + (float) $usageRow->pending_charge;
@@ -245,7 +292,7 @@ try {
                         $debited = hostedai_wallet_debit(
                             $service->userid,
                             $chargeable,
-                            "Hosted AI usage: {$hours}h, vendor cost \${$vendorCost} USD (converted at {$usdToTndRate}) + platform rate {$rate} DT/h (service #{$serviceId}, {$startStr} to {$endStr})",
+                            "Hosted AI usage: {$hours}h, vendor cost \${$vendorCost} USD ({$conversionNote}) + platform rate {$platformRateCharge} {$walletCurrency} (service #{$serviceId}, {$startStr} to {$endStr})",
                             $walletRef
                         );
 
@@ -260,7 +307,7 @@ try {
                                     'updated_at'      => $nowStr,
                                 ]);
                             $totalChargedThisRun += $chargeable;
-                            logActivity("hostedai usage cron: charged {$chargeable} DT ({$hours}h, vendor cost \${$vendorCost} USD converted at {$usdToTndRate} + platform rate {$rate} DT/h, remainder {$remainder} DT banked) from wallet of client {$service->userid} for service {$serviceId}");
+                            logActivity("hostedai usage cron: charged {$chargeable} {$walletCurrency} ({$hours}h, vendor cost \${$vendorCost} USD {$conversionNote}, remainder {$remainder} {$walletCurrency} banked) from wallet of client {$service->userid} for service {$serviceId}");
                         } else {
                             logActivity("hostedai usage cron: wallet debit failed for client {$service->userid} service {$serviceId} — will retry window next run");
                             // Do NOT advance last_billed_at — retry the whole window next run.
@@ -276,11 +323,16 @@ try {
                                 'pending_charge' => $totalDue,
                                 'updated_at'     => $nowStr,
                             ]);
-                        logActivity("hostedai usage cron: banked {$totalDue} DT (below 0.01 DT minimum) for service {$serviceId}");
+                        logActivity("hostedai usage cron: banked {$totalDue} {$walletCurrency} (below 0.01 {$walletCurrency} minimum) for service {$serviceId}");
                     }
                 } else {
                     // Zero vendor cost and zero platform rate — nothing to
-                    // charge, but hours were real; advance.
+                    // charge, but hours were real; advance. Logged (unlike
+                    // before) so a genuinely non-zero pricing policy that
+                    // still reports $0 vendor cost from Hosted AI's billing
+                    // API is visible instead of silently looking identical
+                    // to an intentional free-tier window.
+                    logActivity("hostedai usage cron: service {$serviceId} window {$startStr} -> {$endStr} — {$hours}h, vendor cost \${$vendorCost} USD, platform rate {$platformRateCharge} {$walletCurrency} — nothing to charge this window");
                     Capsule::table('mod_hostedai_usage')
                         ->where('service_id', $serviceId)
                         ->update([
@@ -348,7 +400,7 @@ try {
                 if ($hoursLeft < 1 && !$warned1h) {
                     hostedai_sendLowCreditEmail($client, $service, $hoursLeft, 'Urgent: GPU Credits Almost Exhausted',
                         "Your Hosted AI service (#{$serviceId}) has less than 1 hour of GPU Credits remaining at your current usage rate. "
-                        . "Your service will be suspended automatically once your GPU Credits balance reaches zero.");
+                        . "Your service will be suspended automatically once your GPU Credits balance reaches zero ({$walletCurrency}).");
                     $flagUpdates['warned_1h'] = 1;
                     logActivity("hostedai usage cron: sent 1h urgent low-credit warning to client {$service->userid} (service {$serviceId}, hoursLeft={$hoursLeft})");
                 }
@@ -377,7 +429,7 @@ try {
                 logActivity("hostedai usage cron: suspended service {$serviceId} (client {$service->userid}) — wallet exhausted (balance: {$currentCredit})");
 
                 hostedai_sendLowCreditEmail($client, $service, 0, 'Service Suspended: GPU Credits Exhausted',
-                    "Your Hosted AI service (#{$serviceId}) has been suspended because your GPU Credits balance reached 0 DT. "
+                    "Your Hosted AI service (#{$serviceId}) has been suspended because your GPU Credits balance reached 0 {$walletCurrency}. "
                     . "Please top up your GPU Credits to resume this service.");
                 logActivity("hostedai usage cron: sent suspension notice to client {$service->userid} (service {$serviceId})");
             }
@@ -387,7 +439,11 @@ try {
         }
     }
 
-    logActivity("hostedai usage billing: {$servicesChecked} services checked, {$totalChargedThisRun} DT charged total, {$suspendedCount} suspended");
+    // $totalChargedThisRun can now blend amounts from wallets in different
+    // currencies (TND, EUR, USD, GBP, ...) in a single run — no single unit
+    // label would be accurate here, so none is given; see per-charge log
+    // lines above for each one's actual currency.
+    logActivity("hostedai usage billing: {$servicesChecked} services checked, {$totalChargedThisRun} charged total (mixed currencies), {$suspendedCount} suspended");
 } catch (\Exception $e) {
     logActivity('hostedai usage cron: fatal error: ' . $e->getMessage());
 }
