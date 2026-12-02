@@ -448,17 +448,43 @@ try {
         logActivity("hostedai pool billing: {$cronChecked} services checked, {$cronCreated} invoices created, {$cronSkipped} skipped (already billed)");
     }
     // Suspension & Termination on overdue
-    $invoices = Capsule::table('mod_hostdaiteam_details')->get();
+    // mod_hostdaiteam_details is only created lazily by insert_teamDetail()
+    // for "One Time" billing-cycle services (see Helper.php) — on an
+    // install where that path has never run yet, querying it unguarded
+    // throws a fatal SQL error that aborts this entire cron, including
+    // the invoice-generation logic above it. delete_teamDetail() already
+    // guards the same way; this needed the same guard.
+    if (!Capsule::schema()->hasTable('mod_hostdaiteam_details')) {
+        logActivity('HostedAI Cron: mod_hostdaiteam_details does not exist yet — skipping suspension/termination check.');
+        $invoices = [];
+    } else {
+        $invoices = Capsule::table('mod_hostdaiteam_details')->get();
+    }
 
     foreach ($invoices as $invoice) {
         $invoice_date = Capsule::table('tblinvoices')->where('id', $invoice->invoiceid)->where('status', 'Unpaid')->value('date');
         $product = Capsule::table('tblproducts')->where('id', $invoice->pid)->first();
 
         if ($invoice_date && $product) {
-            $suspend_days = $product->configoption8;
-            $terminate_days = $product->configoption9;
+            // configoption8/9 used to be read here, but those are now
+            // "Unused/Reserved" (8) and the USD to TND Exchange Rate (9) —
+            // see hostedai_ConfigOptions() in hostedai.php. A product with a
+            // real, working exchange rate (e.g. "3.1") would have been
+            // misread as a 3-ish day terminate threshold, and an untouched
+            // text field ('' stored, not NULL) passed the old `!== null`
+            // gate — this logic could have terminated a paying client's
+            // service days after one overdue invoice. Fixed to read the
+            // correct slots (7/8, now relabeled for this exact purpose) and
+            // to require a real positive number before trusting it, instead
+            // of just checking for NULL.
+            $suspend_days = is_numeric($product->configoption7) && (float) $product->configoption7 > 0
+                ? (float) $product->configoption7
+                : 7;
+            $terminate_days = is_numeric($product->configoption8) && (float) $product->configoption8 > 0
+                ? (float) $product->configoption8
+                : 30;
 
-            if ($suspend_days !== null && $terminate_days !== null) {
+            if ($terminate_days > $suspend_days) {
                 $invoiceDate = new DateTime($invoice_date);
                 $today = new DateTime();
                 $daysDiff = $invoiceDate->diff($today)->days;
@@ -473,7 +499,7 @@ try {
                     logActivity("Service ID {$invoice->sid} SUSPENDED - Days since invoice: {$daysDiff} (Limit: {$suspend_days})");
                 }
             } else {
-                logActivity("Service ID {$invoice->sid} - Product found but config options missing.");
+                logActivity("Service ID {$invoice->sid} - Terminate After (Days) ({$terminate_days}) must be greater than Suspend After (Days) ({$suspend_days}) on product {$invoice->pid} — skipping overdue check until fixed.");
             }
         } else {
             logActivity("Skipping service ID {$invoice->sid} - Invoice unpaid: " . ($invoice_date ? 'Yes' : 'No') . ", Product found: " . ($product ? 'Yes' : 'No'));

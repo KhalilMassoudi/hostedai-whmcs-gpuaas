@@ -265,30 +265,34 @@ function hostedai_ConfigOptions(array $params)
             'Description' => '',
         ),
         // configoption7 — formerly a static "Login URL" the client dashboard
-        // linked out to Hosted AI's own panel. Removed: clients manage
-        // everything from their own WHMCS client area and should never be
-        // sent to, or see any branding/button for, Hosted AI's panel
-        // directly. Relabeled rather than deleted, same reason as
-        // configoption8/14 below — WHMCS numbers ConfigOptions by array
-        // position, not key name, so removing this entry would shift every
-        // field after it (8-24) and scramble already-saved per-product
-        // values on every existing product.
+        // linked out to Hosted AI's own panel (removed — clients manage
+        // everything from their own WHMCS client area). Repurposed for
+        // overdue-invoice handling: how many days an unpaid invoice can be
+        // overdue before hostedai_cron.php suspends the service. Only
+        // applies to "One Time" billing-cycle services (the only ones
+        // tracked in mod_hostdaiteam_details) — Monthly/recurring products
+        // use WHMCS's own native overdue-invoice suspension instead. A
+        // non-numeric or blank value (e.g. a leftover old Login URL string)
+        // is never trusted as a day count — the cron falls back to a safe
+        // built-in default instead (see crons/hostedai_cron.php).
         'loginUrl' => array(
-            'FriendlyName' => 'Unused / Reserved',
+            'FriendlyName' => 'Suspend After (Days)',
             'Type' => 'text',
-            'Size' => '255',
+            'Size' => '10',
+            'Default' => '7',
+            'Description' => 'One Time billing-cycle services only: days an invoice can be overdue before the service is suspended. Leave blank/default for the built-in 7-day fallback.',
         ),
-        // configoption8 — unused (never read anywhere in this module).
-        // Relabeled rather than deleted: WHMCS numbers ConfigOptions by
-        // their position in this array, not by key name, so removing an
-        // entry here would shift every field after it (9-24) and scramble
-        // already-saved per-product values (region ID, GPU pool, instance
-        // type, etc.) on every existing product. Safe to repurpose this
-        // slot in place for a future field, same as configoption9 above.
+        // configoption8 — its internal key name ("suspentionDays") suggests
+        // this slot was originally meant for exactly this purpose, before
+        // being orphaned when configoption9 was later repurposed for the
+        // USD to TND Exchange Rate. Reactivated here as the matching
+        // terminate-after threshold for configoption7 above.
         'suspentionDays' => array(
-            'FriendlyName' => 'Unused / Reserved',
+            'FriendlyName' => 'Terminate After (Days)',
             'Type' => 'text',
-            'Size' => '25',
+            'Size' => '10',
+            'Default' => '30',
+            'Description' => 'One Time billing-cycle services only: days an invoice can be overdue before the service (and its Hosted AI instance) is terminated. Must be greater than Suspend After (Days). Leave blank/default for the built-in 30-day fallback.',
         ),
         // configoption9 — repurposed from the unused "No. of Termination
         // Days" field (never read anywhere in this module) to carry the
